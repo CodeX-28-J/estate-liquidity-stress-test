@@ -12,7 +12,7 @@ Everything here is arithmetic on a balance sheet. There is one invented family
 Money is decimal, not floating point: the tax bill and the gap are exact to the
 cent. Only the random market moves in the simulation start life as floats.
 
-Python 3.9 or later, standard library only:  python estate_liquidity.py
+Python 3.11 or later, standard library only:  python estate_liquidity.py
 
 This is a teaching model, not tax or legal advice. The limits are listed in the
 README under "What the model leaves out".

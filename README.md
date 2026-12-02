@@ -13,7 +13,7 @@ python estate_liquidity.py        # prints the tables below
 python -m unittest -v             # fourteen checks
 ```
 
-Python 3.9 or later.
+Python 3.11 or later. The checks run on 3.11 and 3.13.
 
 ## The sample family
 
