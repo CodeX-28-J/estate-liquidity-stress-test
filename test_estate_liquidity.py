@@ -1,22 +1,34 @@
 """Checks that can fail.  Run:  python -m unittest -v"""
 
+import contextlib
+import io
+import re
+import statistics
 import unittest
 from dataclasses import replace
 from decimal import Decimal
 
 from estate_liquidity import (
+    BASIC_EXCLUSION_2026,
     SAMPLE_FAMILY,
     Estate,
     Property,
     assess,
+    chance_of_forced_sale,
     draw_shocks,
+    due_at_deadline,
     forced_discount,
+    installment_election,
     liquidity_to_arrange,
+    liquidity_to_arrange_closed_form,
+    main,
     simulate,
     tax_due,
+    with_active,
 )
 
 SHOCKS = draw_shocks(trials=4_000)
+CENT = Decimal("0.01")
 
 
 class TaxArithmetic(unittest.TestCase):
@@ -54,6 +66,54 @@ class TaxArithmetic(unittest.TestCase):
             assess(SAMPLE_FAMILY, liquid_shock=1.2)
         with self.assertRaises(ValueError):
             assess(SAMPLE_FAMILY, property_shock=-0.1)
+
+
+class InstallmentElection(unittest.TestCase):
+    def test_by_hand(self):
+        # Adjusted gross estate: 70,000,000 - 9,000,000 = 61,000,000.
+        # Warehouse (21.0M - 4.0M) + apartments (17.5M - 3.5M) = 31,000,000 of business.
+        # Share 31/61 = 50.8%, over 35%, so 31/61 of the 12,400,000 may be spread:
+        # 6,301,639.34 deferred, 6,098,360.66 due at nine months.
+        estate = with_active(SAMPLE_FAMILY, ("Warehouse", "Apartment block"))
+        e = installment_election(estate)
+        self.assertEqual(e.adjusted_gross_estate, Decimal("61000000"))
+        self.assertEqual(e.business_amount, Decimal("31000000"))
+        self.assertTrue(e.qualifies)
+        self.assertEqual(e.tax_deferred.quantize(CENT), Decimal("6301639.34"))
+        self.assertEqual(e.tax_due_at_deadline.quantize(CENT), Decimal("6098360.66"))
+        self.assertEqual(e.tax_deferred + e.tax_due_at_deadline, tax_due(estate))
+
+    def test_exactly_35_percent_does_not_qualify(self):
+        def estate(business_value):
+            return Estate(
+                properties=(
+                    Property("Business", business_value, active_business=True),
+                    Property("Investment", 100_000_000 - business_value),
+                ),
+                liquid_assets=0,
+                exclusion_available=Decimal(0),
+                elect_installments=True,
+            )
+
+        at_the_line = installment_election(estate(35_000_000))
+        over_the_line = installment_election(estate(35_000_001))
+        self.assertFalse(at_the_line.qualifies)  # the statute says "exceeds"
+        self.assertEqual(at_the_line.tax_deferred, 0)
+        self.assertTrue(over_the_line.qualifies)
+
+    def test_passive_buildings_defer_nothing(self):
+        estate = replace(SAMPLE_FAMILY, elect_installments=True)
+        self.assertEqual(due_at_deadline(estate), tax_due(estate))
+
+    def test_qualifying_without_electing_changes_nothing(self):
+        qualifies = with_active(SAMPLE_FAMILY, ("Warehouse", "Apartment block"))
+        not_elected = replace(qualifies, elect_installments=False)
+        self.assertEqual(due_at_deadline(not_elected), tax_due(not_elected))
+
+    def test_the_whole_bill_is_still_reported(self):
+        r = assess(with_active(SAMPLE_FAMILY, ("Warehouse", "Apartment block")))
+        self.assertEqual(r.tax_due, Decimal("12400000"))
+        self.assertEqual(r.tax_deferred + r.due_at_deadline, r.tax_due)
 
 
 class ForcedSales(unittest.TestCase):
@@ -117,6 +177,57 @@ class Simulation(unittest.TestCase):
         short = replace(SAMPLE_FAMILY, insurance_outside_estate=int(needed) - 250_000)
         self.assertLessEqual(simulate(covered, SHOCKS)["chance_of_forced_sale"], Decimal("0.05"))
         self.assertGreater(simulate(short, SHOCKS)["chance_of_forced_sale"], Decimal("0.05"))
+
+    def test_the_two_ways_of_counting_forced_sales_agree(self):
+        for cash in (0, 5_000_000, 7_000_000, 9_000_000):
+            by_shortfall = chance_of_forced_sale(SAMPLE_FAMILY, SHOCKS, cash)
+            by_running_it = simulate(
+                replace(SAMPLE_FAMILY, insurance_outside_estate=cash), SHOCKS
+            )["chance_of_forced_sale"]
+            self.assertAlmostEqual(by_shortfall, float(by_running_it))
+
+
+class TrustingTheSimulation(unittest.TestCase):
+    def test_simulation_agrees_with_the_closed_form(self):
+        simulated = liquidity_to_arrange(SAMPLE_FAMILY, draw_shocks())
+        exact = liquidity_to_arrange_closed_form(SAMPLE_FAMILY)
+        self.assertLess(abs(simulated - exact) / exact, Decimal("0.005"))  # within half a percent
+
+    def test_the_answer_does_not_depend_on_the_seed(self):
+        answers = [liquidity_to_arrange(SAMPLE_FAMILY, draw_shocks(seed=s)) for s in range(1, 6)]
+        self.assertLess((max(answers) - min(answers)) / min(answers), Decimal("0.01"))
+
+    def test_fat_tails_keep_the_volatility_and_move_the_extremes(self):
+        normal = [z for _, z in draw_shocks(tails="normal", trials=40_000) if z > 0]
+        fat = [z for _, z in draw_shocks(tails="fat", trials=40_000) if z > 0]
+        # Same scale: root mean square of the falls within 5% of each other.
+        rms = lambda xs: statistics.fmean(x * x for x in xs) ** 0.5  # noqa: E731
+        self.assertAlmostEqual(rms(fat) / rms(normal), 1.0, delta=0.05)
+        # Heavier far tail: the 99.5th percentile fall is larger.
+        self.assertGreater(sorted(fat)[int(0.995 * len(fat))], sorted(normal)[int(0.995 * len(normal))])
+
+    def test_an_unknown_tail_is_refused(self):
+        with self.assertRaises(ValueError):
+            draw_shocks(tails="lognormal")
+
+
+class TheWriteUp(unittest.TestCase):
+    def test_every_dollar_figure_in_the_readme_comes_from_the_model(self):
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            main()
+        figure = re.compile(r"\$\d{1,3}(?:,\d{3})+")
+        from_the_model = set(figure.findall(printed.getvalue()))
+        inputs = {
+            sum(p.value for p in SAMPLE_FAMILY.properties),
+            sum(p.debt for p in SAMPLE_FAMILY.properties),
+            int(2 * BASIC_EXCLUSION_2026),
+            int(BASIC_EXCLUSION_2026),
+        }
+        allowed = from_the_model | {f"${amount:,}" for amount in inputs}
+        with open("README.md", encoding="utf-8") as handle:
+            in_the_readme = set(figure.findall(handle.read()))
+        self.assertEqual(in_the_readme - allowed, set())
 
 
 if __name__ == "__main__":

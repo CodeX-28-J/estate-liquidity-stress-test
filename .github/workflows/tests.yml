@@ -18,3 +18,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -m unittest -v
       - run: python estate_liquidity.py
+      - name: The committed chart matches the model
+        run: |
+          python make_chart.py
+          git diff --exit-code docs/
