@@ -11,16 +11,7 @@ from bisect import bisect_right
 from decimal import Decimal
 from pathlib import Path
 
-from estate_liquidity import (
-    ONE,
-    SAMPLE_FAMILY,
-    ZERO,
-    _fall,
-    assess,
-    draw_shocks,
-    due_at_deadline,
-    liquidity_to_arrange,
-)
+from estate_liquidity import SAMPLE_FAMILY, assess, draw_shocks, liquidity_to_arrange, shortfalls
 
 OUT = Path(__file__).parent / "docs" / "forced-sale-curve.svg"
 
@@ -51,13 +42,11 @@ def curve() -> tuple[list[tuple[int, float]], Decimal, Decimal]:
     """(cash arranged, chance of a forced sale) pairs, the calm-market gap and
     the amount to arrange."""
     shocks = draw_shocks()
-    due = due_at_deadline(SAMPLE_FAMILY)
-    liquid = Decimal(SAMPLE_FAMILY.liquid_assets)
-    shortfalls = sorted(max(ZERO, due - liquid * (ONE - _fall(fall))) for _, fall in shocks)
+    short = shortfalls(SAMPLE_FAMILY, shocks)
     points = []
     for cash in range(X_MIN, X_MAX + 1, STEP):
-        still_short = len(shortfalls) - bisect_right(shortfalls, cash)
-        points.append((cash, still_short / len(shortfalls)))
+        still_short = len(short) - bisect_right(short, cash)
+        points.append((cash, still_short / len(short)))
     return points, assess(SAMPLE_FAMILY).gap, liquidity_to_arrange(SAMPLE_FAMILY, shocks)
 
 

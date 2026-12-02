@@ -13,6 +13,7 @@ from estate_liquidity import (
     SAMPLE_FAMILY,
     Estate,
     Property,
+    Shock,
     assess,
     chance_of_forced_sale,
     draw_shocks,
@@ -24,6 +25,7 @@ from estate_liquidity import (
     main,
     simulate,
     tax_due,
+    valuation_factors,
     with_active,
 )
 
@@ -101,6 +103,12 @@ class InstallmentElection(unittest.TestCase):
         self.assertEqual(at_the_line.tax_deferred, 0)
         self.assertTrue(over_the_line.qualifies)
 
+    def test_one_building_short_of_the_line_defers_nothing(self):
+        # Apartment block alone: (17.5M - 3.5M) / 61M = 23%, under 35%.
+        e = installment_election(with_active(SAMPLE_FAMILY, ("Apartment block",)))
+        self.assertFalse(e.qualifies)
+        self.assertEqual(e.tax_due_at_deadline, Decimal("12400000"))
+
     def test_passive_buildings_defer_nothing(self):
         estate = replace(SAMPLE_FAMILY, elect_installments=True)
         self.assertEqual(due_at_deadline(estate), tax_due(estate))
@@ -114,6 +122,58 @@ class InstallmentElection(unittest.TestCase):
         r = assess(with_active(SAMPLE_FAMILY, ("Warehouse", "Apartment block")))
         self.assertEqual(r.tax_due, Decimal("12400000"))
         self.assertEqual(r.tax_deferred + r.due_at_deadline, r.tax_due)
+
+
+class AlternateValuation(unittest.TestCase):
+    ELECTED = replace(SAMPLE_FAMILY, elect_alternate_valuation=True)
+
+    def test_by_hand(self):
+        # Six months on, property is down 10% and the portfolio 20%.
+        # Gross: 64,000,000 x 0.90 + 6,000,000 x 0.80 = 62,400,000 (was 70,000,000).
+        # Taxable: 62,400,000 - 9,000,000 - 30,000,000 = 23,400,000.  Tax: 9,360,000.
+        shock = Shock(0.10, 0.20, property_move_at_six=-0.10, liquid_move_at_six=-0.20)
+        r = assess(self.ELECTED, shock=shock)
+        self.assertTrue(r.alternate_valuation_used)
+        self.assertEqual(r.gross_estate, Decimal("62400000"))
+        self.assertEqual(r.tax_due, Decimal("9360000"))
+        # Cash is what the portfolio is worth at nine months: 4,800,000.
+        self.assertEqual(r.gap, Decimal("4560000"))
+
+    def test_not_used_when_values_rose(self):
+        shock = Shock(0.0, 0.0, property_move_at_six=0.05, liquid_move_at_six=0.05)
+        r = assess(self.ELECTED, shock=shock)
+        self.assertFalse(r.alternate_valuation_used)
+        self.assertEqual(r.tax_due, Decimal("12400000"))
+
+    def test_it_is_all_or_nothing(self):
+        # Property up 2%, portfolio down 30%: the estate as a whole is lower,
+        # so everything is revalued, including the property that rose.
+        # 64,000,000 x 1.02 + 6,000,000 x 0.70 = 69,480,000; tax 12,192,000.
+        shock = Shock(0.0, 0.30, property_move_at_six=0.02, liquid_move_at_six=-0.30)
+        r = assess(self.ELECTED, shock=shock)
+        self.assertTrue(r.alternate_valuation_used)
+        self.assertEqual(r.tax_due, Decimal("12192000"))
+
+    def test_nothing_changes_unless_elected(self):
+        shock = Shock(0.10, 0.20, property_move_at_six=-0.10, liquid_move_at_six=-0.20)
+        r = assess(SAMPLE_FAMILY, shock=shock)
+        self.assertFalse(r.alternate_valuation_used)
+        self.assertEqual(r.tax_due, Decimal("12400000"))
+
+    def test_the_election_never_raises_the_bill(self):
+        base = tax_due(SAMPLE_FAMILY)
+        for shock in SHOCKS:
+            property_factor, liquid_factor, _ = valuation_factors(self.ELECTED, shock)
+            self.assertLessEqual(tax_due(self.ELECTED, property_factor, liquid_factor), base)
+
+    def test_it_lowers_the_amount_to_arrange(self):
+        self.assertLess(
+            liquidity_to_arrange(self.ELECTED, SHOCKS), liquidity_to_arrange(SAMPLE_FAMILY, SHOCKS)
+        )
+
+    def test_the_closed_form_refuses_it(self):
+        with self.assertRaises(ValueError):
+            liquidity_to_arrange_closed_form(self.ELECTED)
 
 
 class ForcedSales(unittest.TestCase):
@@ -157,12 +217,23 @@ class Simulation(unittest.TestCase):
     def test_same_seed_same_shocks(self):
         self.assertEqual(draw_shocks(trials=500), draw_shocks(trials=500))
 
-    def test_volatility_scales_with_the_square_root_of_time(self):
-        nine = draw_shocks(months=9, trials=500)
-        thirty_six = draw_shocks(months=36, trials=500)
-        for (p9, l9), (p36, l36) in zip(nine, thirty_six):
-            self.assertAlmostEqual(p36, min(0.60, 2 * p9))
-            self.assertAlmostEqual(l36, min(0.60, 2 * l9))
+    def test_the_two_steps_add_up_to_the_whole_period(self):
+        shocks = draw_shocks(trials=40_000)
+        # Six months: the signed move has volatility 15% x sqrt(6/12).
+        six = [s.liquid_move_at_six for s in shocks]
+        self.assertAlmostEqual(statistics.pstdev(six), 0.15 * 0.5**0.5, delta=0.002)
+        # Nine months: falls only, so the root mean square is sigma / sqrt(2),
+        # with sigma = 15% x sqrt(9/12).
+        nine = [s.liquid_fall for s in shocks]
+        rms = statistics.fmean(x * x for x in nine) ** 0.5
+        self.assertAlmostEqual(rms, 0.15 * 0.75**0.5 / 2**0.5, delta=0.002)
+
+    def test_property_and_liquid_assets_move_together(self):
+        shocks = draw_shocks(trials=40_000)
+        correlation = statistics.correlation(
+            [s.property_move_at_six for s in shocks], [s.liquid_move_at_six for s in shocks]
+        )
+        self.assertAlmostEqual(correlation, 0.5, delta=0.02)
 
     def test_more_cash_never_makes_it_worse(self):
         bare = simulate(SAMPLE_FAMILY, SHOCKS)
@@ -198,8 +269,8 @@ class TrustingTheSimulation(unittest.TestCase):
         self.assertLess((max(answers) - min(answers)) / min(answers), Decimal("0.01"))
 
     def test_fat_tails_keep_the_volatility_and_move_the_extremes(self):
-        normal = [z for _, z in draw_shocks(tails="normal", trials=40_000) if z > 0]
-        fat = [z for _, z in draw_shocks(tails="fat", trials=40_000) if z > 0]
+        normal = [s.liquid_fall for s in draw_shocks(tails="normal", trials=40_000) if s.liquid_fall > 0]
+        fat = [s.liquid_fall for s in draw_shocks(tails="fat", trials=40_000) if s.liquid_fall > 0]
         # Same scale: root mean square of the falls within 5% of each other.
         rms = lambda xs: statistics.fmean(x * x for x in xs) ** 0.5  # noqa: E731
         self.assertAlmostEqual(rms(fat) / rms(normal), 1.0, delta=0.05)
