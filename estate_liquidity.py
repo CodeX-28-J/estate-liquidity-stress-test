@@ -25,6 +25,7 @@ import random
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from statistics import NormalDist
+from typing import NamedTuple
 
 ZERO = Decimal(0)
 ONE = Decimal(1)
@@ -33,6 +34,7 @@ ONE = Decimal(1)
 BASIC_EXCLUSION_2026 = Decimal(15_000_000)  # per person, year of death 2026
 TOP_RATE = Decimal("0.40")
 MONTHS_UNTIL_DUE = Decimal(9)
+MONTHS_TO_ALTERNATE_VALUATION = 6  # section 2032
 INSTALLMENT_THRESHOLD = Decimal("0.35")  # section 6166: share of the adjusted gross estate
 
 # --- Illustrative assumptions, not market data --------------------------------
@@ -71,6 +73,7 @@ class Estate:
     credit_line: int = 0  # committed before death, drawable by the estate
     insurance_outside_estate: int = 0  # e.g. held in a trust, not in the taxable estate
     elect_installments: bool = False  # pay the business share of the tax over years, if allowed
+    elect_alternate_valuation: bool = False  # value the estate six months after death, if lower
     sale_order: tuple[str, ...] = field(default_factory=tuple)  # agreed order; default = as listed
 
 
@@ -90,6 +93,7 @@ class Election:
 class Result:
     gross_estate: Decimal
     taxable_estate: Decimal
+    alternate_valuation_used: bool  # the estate was valued six months after death
     tax_due: Decimal  # the whole bill
     tax_deferred: Decimal  # the part moved into installments, if elected and allowed
     due_at_deadline: Decimal  # what must be paid at nine months
@@ -98,6 +102,15 @@ class Result:
     properties_sold: tuple[str, ...]
     value_given_up: Decimal  # discount plus selling costs on what was sold
     unfunded: Decimal  # still unpaid after every building is sold
+
+
+class Shock(NamedTuple):
+    """Falls in value after death, as shares between 0 and 1."""
+
+    property_fall: float  # by the day the tax is paid
+    liquid_fall: float
+    property_move_at_six: float = 0.0  # signed move by the alternate valuation date
+    liquid_move_at_six: float = 0.0  # (negative is a fall, positive a rise)
 
 
 # --- The tax ------------------------------------------------------------------
@@ -111,25 +124,49 @@ def _fall(shock: float | Decimal) -> Decimal:
     return fall
 
 
-def _gross(estate: Estate) -> Decimal:
-    return Decimal(sum(p.value for p in estate.properties) + estate.liquid_assets)
+def _gross(estate: Estate, property_factor: Decimal = ONE, liquid_factor: Decimal = ONE) -> Decimal:
+    """Gross estate. The factors revalue it at a later date (1 = date of death)."""
+    return (
+        Decimal(sum(p.value for p in estate.properties)) * property_factor
+        + Decimal(estate.liquid_assets) * liquid_factor
+    )
 
 
 def _debts(estate: Estate) -> Decimal:
     return Decimal(sum(p.debt for p in estate.properties))
 
 
-def tax_due(estate: Estate) -> Decimal:
-    """Federal estate tax on date-of-death values.
+def tax_due(estate: Estate, property_factor: Decimal = ONE, liquid_factor: Decimal = ONE) -> Decimal:
+    """Federal estate tax, on date-of-death values unless factors are given.
 
     With no prior taxable gifts, the unified credit absorbs the lower brackets,
     so the tax is the top rate on whatever exceeds the exclusion.
     """
-    taxable = max(ZERO, _gross(estate) - _debts(estate) - estate.exclusion_available)
+    gross = _gross(estate, property_factor, liquid_factor)
+    taxable = max(ZERO, gross - _debts(estate) - estate.exclusion_available)
     return estate.tax_rate * taxable
 
 
-def installment_election(estate: Estate) -> Election:
+def valuation_factors(estate: Estate, shock: Shock | None) -> tuple[Decimal, Decimal, bool]:
+    """The factors the estate is valued at, and whether the alternate date is used.
+
+    Section 2032 lets the executor value everything six months after death,
+    all or nothing, and only if that lowers both the gross estate and the tax.
+    """
+    if not estate.elect_alternate_valuation or shock is None:
+        return ONE, ONE, False
+    property_factor = ONE + Decimal(str(round(shock.property_move_at_six, 6)))
+    liquid_factor = ONE + Decimal(str(round(shock.liquid_move_at_six, 6)))
+    lowers_estate = _gross(estate, property_factor, liquid_factor) < _gross(estate)
+    lowers_tax = tax_due(estate, property_factor, liquid_factor) < tax_due(estate)
+    if lowers_estate and lowers_tax:
+        return property_factor, liquid_factor, True
+    return ONE, ONE, False
+
+
+def installment_election(
+    estate: Estate, property_factor: Decimal = ONE, liquid_factor: Decimal = ONE
+) -> Election:
     """The section 6166 election, reduced to its two tests.
 
     1. The closely held business must be more than 35% of the adjusted gross
@@ -141,9 +178,12 @@ def installment_election(estate: Estate) -> Election:
     secured on it. Whether a building is an active business or a passive
     investment is a question of fact that this model takes as an input.
     """
-    bill = tax_due(estate)
-    adjusted = _gross(estate) - _debts(estate)
-    business = Decimal(sum(p.value - p.debt for p in estate.properties if p.active_business))
+    bill = tax_due(estate, property_factor, liquid_factor)
+    adjusted = _gross(estate, property_factor, liquid_factor) - _debts(estate)
+    business = sum(
+        (Decimal(p.value) * property_factor - p.debt for p in estate.properties if p.active_business),
+        ZERO,
+    )
     share = business / adjusted if adjusted > ZERO else ZERO
     qualifies = share > INSTALLMENT_THRESHOLD
     deferred = bill * share if qualifies else ZERO
@@ -157,11 +197,12 @@ def installment_election(estate: Estate) -> Election:
     )
 
 
-def due_at_deadline(estate: Estate) -> Decimal:
+def due_at_deadline(estate: Estate, shock: Shock | None = None) -> Decimal:
     """What must be paid nine months after death."""
+    property_factor, liquid_factor, _ = valuation_factors(estate, shock)
     if estate.elect_installments:
-        return installment_election(estate).tax_due_at_deadline
-    return tax_due(estate)
+        return installment_election(estate, property_factor, liquid_factor).tax_due_at_deadline
+    return tax_due(estate, property_factor, liquid_factor)
 
 
 # --- One period ---------------------------------------------------------------
@@ -180,21 +221,28 @@ def assess(
     estate: Estate,
     property_shock: float | Decimal = ZERO,
     liquid_shock: float | Decimal = ZERO,
+    shock: Shock | None = None,
 ) -> Result:
     """Work out the tax, the cash, the gap, and what closing the gap costs.
 
     The shocks are falls in value between the date of death and the day the tax
-    is paid (0.20 means a 20% fall). The tax is computed on date-of-death
-    values, so a fall after death shrinks the cash and the sale proceeds but
-    not the bill.
+    is paid (0.20 means a 20% fall). Pass either the two nine-month falls, or a
+    full Shock that also carries the six-month falls.
+
+    Unless the alternate valuation is elected, the tax is computed on
+    date-of-death values, so a fall after death shrinks the cash and the sale
+    proceeds but not the bill.
     """
+    if shock is not None:
+        property_shock, liquid_shock = shock.property_fall, shock.liquid_fall
     property_fall = _fall(property_shock)
     liquid_fall = _fall(liquid_shock)
 
-    gross = _gross(estate)
+    property_factor, liquid_factor, alternate = valuation_factors(estate, shock)
+    gross = _gross(estate, property_factor, liquid_factor)
     taxable = max(ZERO, gross - _debts(estate) - estate.exclusion_available)
-    bill = tax_due(estate)
-    due_now = due_at_deadline(estate)
+    bill = tax_due(estate, property_factor, liquid_factor)
+    due_now = due_at_deadline(estate, shock)
 
     cash = (
         Decimal(estate.liquid_assets) * (ONE - liquid_fall)
@@ -230,6 +278,7 @@ def assess(
     return Result(
         gross_estate=gross,
         taxable_estate=taxable,
+        alternate_valuation_used=alternate,
         tax_due=bill,
         tax_deferred=bill - due_now,
         due_at_deadline=due_now,
@@ -252,32 +301,53 @@ def draw_shocks(
     correlation: float = CORRELATION,
     tails: str = "normal",
     seed: int = 7,
-) -> list[tuple[float, float]]:
+) -> list[Shock]:
     """Random falls in property and liquid values over the period.
 
-    Volatility is quoted per year and scaled to the period by the square root
-    of time. Draws are correlated. tails="normal" uses the normal distribution;
-    tails="fat" uses a Student-t with four degrees of freedom, rescaled to the
-    same volatility, which puts more weight on bad periods. A rise is recorded
-    as no fall: it does not reduce the bill, and counting on it would flatter
-    the result.
+    Each period is drawn in two steps: the move to the alternate valuation date
+    (six months), then the move from there to the deadline. Volatility is
+    quoted per year and scaled by the square root of time, so the two steps
+    together have the volatility of the whole period. Draws are correlated.
+
+    tails="normal" uses the normal distribution; tails="fat" uses a Student-t
+    with four degrees of freedom, rescaled to the same volatility, which puts
+    more weight on bad periods.
+
+    By the deadline a rise is recorded as no fall: counting on one to pay the
+    bill would flatter the result. At six months the move is kept with its
+    sign, because the alternate valuation is only elected when values are
+    lower.
     """
     if tails not in ("normal", "fat"):
         raise ValueError('tails is "normal" or "fat"')
-    scale = (months / 12.0) ** 0.5
+    first = min(float(MONTHS_TO_ALTERNATE_VALUATION), months)
+    steps = ((first / 12.0) ** 0.5, ((months - first) / 12.0) ** 0.5)
     rng = random.Random(seed)
+    cross = (1.0 - correlation**2) ** 0.5
+
+    def clamp(move: float) -> float:
+        return min(LARGEST_MOVE, max(0.0, -move))
+
     shocks = []
     for _ in range(trials):
-        z1 = rng.gauss(0.0, 1.0)
-        z2 = correlation * z1 + (1.0 - correlation**2) ** 0.5 * rng.gauss(0.0, 1.0)
+        stretch = 1.0
         if tails == "fat":
             df = FAT_TAIL_DEGREES
             chi_square = rng.gammavariate(df / 2.0, 2.0)
             stretch = (df / chi_square) ** 0.5 / (df / (df - 2.0)) ** 0.5  # unit variance
-            z1, z2 = z1 * stretch, z2 * stretch
-        property_fall = min(LARGEST_MOVE, max(0.0, -property_vol_per_year * scale * z1))
-        liquid_fall = min(LARGEST_MOVE, max(0.0, -liquid_vol_per_year * scale * z2))
-        shocks.append((property_fall, liquid_fall))
+        property_move = liquid_move = 0.0
+        at_six = (0.0, 0.0)
+        for index, scale in enumerate(steps):
+            z1 = rng.gauss(0.0, 1.0)
+            z2 = correlation * z1 + cross * rng.gauss(0.0, 1.0)
+            property_move += property_vol_per_year * scale * stretch * z1
+            liquid_move += liquid_vol_per_year * scale * stretch * z2
+            if index == 0:
+                at_six = (
+                    max(-LARGEST_MOVE, min(LARGEST_MOVE, property_move)),
+                    max(-LARGEST_MOVE, min(LARGEST_MOVE, liquid_move)),
+                )
+        shocks.append(Shock(clamp(property_move), clamp(liquid_move), *at_six))
     return shocks
 
 
@@ -287,15 +357,15 @@ def percentile(sorted_values: list, share: float):
     return sorted_values[index]
 
 
-def simulate(estate: Estate, shocks: list[tuple[float, float]]) -> dict[str, Decimal]:
+def simulate(estate: Estate, shocks: list[Shock]) -> dict[str, Decimal]:
     """Run the estate through every pair of shocks.
 
     Returns how often a building must be sold and how much value is given up.
     """
     losses = []
     forced = 0
-    for property_fall, liquid_fall in shocks:
-        result = assess(estate, property_fall, liquid_fall)
+    for shock in shocks:
+        result = assess(estate, shock=shock)
         losses.append(result.value_given_up)
         if result.properties_sold:
             forced += 1
@@ -308,26 +378,32 @@ def simulate(estate: Estate, shocks: list[tuple[float, float]]) -> dict[str, Dec
     }
 
 
-def _shortfall(estate: Estate, liquid_fall: float) -> Decimal:
-    """What is due at the deadline less the liquid assets after a fall."""
-    return max(
-        ZERO, due_at_deadline(estate) - Decimal(estate.liquid_assets) * (ONE - _fall(liquid_fall))
-    )
+def _shortfall(estate: Estate, shock: Shock) -> Decimal:
+    """What is due at the deadline less the liquid assets after the fall."""
+    liquid = Decimal(estate.liquid_assets) * (ONE - _fall(shock.liquid_fall))
+    return max(ZERO, due_at_deadline(estate, shock) - liquid)
+
+
+def shortfalls(estate: Estate, shocks: list[Shock]) -> list[Decimal]:
+    """The shortfall in every simulated period, smallest first."""
+    if not estate.elect_alternate_valuation:
+        # The amount due is the same in every period: compute it once.
+        due = due_at_deadline(estate)
+        liquid = Decimal(estate.liquid_assets)
+        return sorted(max(ZERO, due - liquid * (ONE - _fall(s.liquid_fall))) for s in shocks)
+    return sorted(_shortfall(estate, shock) for shock in shocks)
 
 
 def liquidity_to_arrange(
-    estate: Estate, shocks: list[tuple[float, float]], confidence: float = 0.95
+    estate: Estate, shocks: list[Shock], confidence: float = 0.95
 ) -> Decimal:
     """Cash to arrange, beyond what the estate holds, so that no building has
     to be sold in `confidence` of the periods.
 
-    A sale is forced exactly when the amount due exceeds the cash. The amount
-    due is fixed at death and the shortfall rises with the fall in the liquid
-    portfolio, so the answer is the shortfall at that percentile of the fall.
-    No search is needed.
+    A sale is forced exactly when the amount due exceeds the cash, so the
+    answer is a percentile of the simulated shortfall. No search is needed.
     """
-    falls = sorted(liquid_fall for _, liquid_fall in shocks)
-    return _shortfall(estate, percentile(falls, confidence))
+    return percentile(shortfalls(estate, shocks), confidence)
 
 
 def liquidity_to_arrange_closed_form(
@@ -341,18 +417,17 @@ def liquidity_to_arrange_closed_form(
     The fall at the chosen confidence is z x volatility x sqrt(time). The
     simulation is checked against this in the tests.
     """
+    if estate.elect_alternate_valuation:
+        raise ValueError("no closed form once the bill itself moves with the market")
     z = NormalDist().inv_cdf(confidence)
     fall = min(LARGEST_MOVE, z * liquid_vol_per_year * (months / 12.0) ** 0.5)
-    return _shortfall(estate, fall)
+    return _shortfall(estate, Shock(property_fall=0.0, liquid_fall=fall))
 
 
-def chance_of_forced_sale(
-    estate: Estate, shocks: list[tuple[float, float]], cash_arranged: int
-) -> float:
+def chance_of_forced_sale(estate: Estate, shocks: list[Shock], cash_arranged: int) -> float:
     """Share of periods in which a building must be sold, given cash arranged."""
-    falls = [liquid_fall for _, liquid_fall in shocks]
-    forced = sum(1 for fall in falls if _shortfall(estate, fall) > cash_arranged)
-    return forced / len(falls)
+    short = shortfalls(estate, shocks)
+    return sum(1 for amount in short if amount > cash_arranged) / len(short)
 
 
 # --- One invented family ------------------------------------------------------
@@ -377,9 +452,10 @@ HEDGES = {
 
 # Which buildings are run as a business decides whether the tax can be spread.
 BUSINESS_CASES = {
-    "No building is an active business": (),
-    "Warehouse and apartment block are": ("Warehouse", "Apartment block"),
-    "Every rented building is": ("Warehouse", "Apartment block", "Retail strip", "Office building"),
+    "None": (),
+    "Apartment block": ("Apartment block",),
+    "Apartment block and retail strip": ("Apartment block", "Retail strip"),
+    "All four rented buildings": ("Warehouse", "Apartment block", "Retail strip", "Office building"),
 }
 
 
@@ -446,6 +522,17 @@ def main() -> None:
             f"{money(election.tax_due_at_deadline):>17}"
             f"{money(liquidity_to_arrange(estate, shocks)):>13}"
         )
+
+    print()
+    print("IF THE ESTATE CAN BE VALUED SIX MONTHS AFTER DEATH")
+    elected = replace(SAMPLE_FAMILY, elect_alternate_valuation=True)
+    used = sum(1 for shock in shocks if valuation_factors(elected, shock)[2]) / len(shocks)
+    with_election = liquidity_to_arrange(elected, shocks)
+    print(f"  {'Valuation':<36}{'To arrange':>14}")
+    print(f"  {'Date of death':<36}{money(needed):>14}")
+    print(f"  {'Six months after, when lower':<36}{money(with_election):>14}")
+    print(f"  The election lowers the bill in {used:.0%} of periods")
+    print(f"  and takes {money(needed - with_election)} off the cash to arrange.")
 
     print()
     print("HOW FAR THE NUMBER MOVES")
